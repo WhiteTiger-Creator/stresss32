@@ -13,7 +13,6 @@ python3 -c "import json;print(json.dumps(json.load(open('/app/docs/catalog_contr
 # Locate the governing CAB entries. The log is long and mostly routine, so index the
 # ticketed decisions first, then read the ones that govern each stage.
 grep -n "CHG-" /app/job/catalog_review_log.md | head -60 || true
-python3 -c "import json;print(json.dumps(json.load(open('/app/docs/catalog_contract.json'))['governing_entry_index'],indent=2))"
 
 # Confirm which entries are superseded rather than governing.
 grep -n "Superseded\|Revised" /app/job/catalog_review_log.md | head -20 || true
