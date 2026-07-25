@@ -1,0 +1,8 @@
+{
+  "primary_summary_sha256": "eace8d96ebad6d0b649e83dbb610a6e0ebc03ee904a1cff53602e7c7f748e3f7",
+  "primary_windows_sha256": "3ff38df6475a525768da3e0e20dd2b2e777e85ee6654443e7aa3715eb78c41c4",
+  "primary_queue_sha256": "3df22767ad952b626c051a3dd6b0edb67765fe1b0542fc6b5d3277889c13576b",
+  "alternate_summary_sha256": "5793d196cc2368689f2365f7abd63dad034b7fb777ce25a9b49b7b674514add9",
+  "alternate_windows_sha256": "b37af858e69e339aea236814facf03f47714ef7124a795e2dbf23e1025153821",
+  "alternate_queue_sha256": "a765868a04ad46267fca4bfb470a9b6d7e54e96f7713f568ba0429a1ba73889e"
+}
