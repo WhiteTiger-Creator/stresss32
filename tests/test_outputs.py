@@ -702,6 +702,11 @@ def test_sparse_policy_and_override_inherit_complete_defaults():
                 for row in queue
                 if row["service"] == "auth"
             )
+            # Fields omitted from the sparse default fall back to the CHG-2221 baseline
+            # (per CHG-2222), so default-profile services carry queue_min_effective_ms = 234.
+            default_rows = [row for row in queue if row["policy_profile"] == "default"]
+            assert default_rows, "no default-profile rows to exercise the sparse fallback"
+            assert all(row["policy_queue_min_ms"] == 234 for row in default_rows)
     finally:
         POLICY_PATH.write_text(original)
 
