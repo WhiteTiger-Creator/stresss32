@@ -1420,11 +1420,22 @@ CRON_LINE = (
 
 
 def test_service_account_provisioned():
-    """The svc-catalog system account exists with a non-interactive shell."""
+    """svc-catalog exists as a dedicated SYSTEM account with a non-interactive shell.
+
+    Per the runbook the scheduled compile runs under a dedicated *system* account, so a
+    disabled shell alone is not enough: the account must sit in the system uid range (as
+    `useradd --system` provisions it), not be a regular interactive user that merely had its
+    shell disabled.
+    """
     import pwd
 
     entry = pwd.getpwnam("svc-catalog")
-    assert entry.pw_shell in ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false")
+    assert entry.pw_shell in ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false"), (
+        f"svc-catalog must have a non-interactive shell, has {entry.pw_shell!r}"
+    )
+    assert entry.pw_uid < 1000, (
+        f"svc-catalog must be a system account (uid < 1000), has uid {entry.pw_uid}"
+    )
 
 
 def test_stale_compile_lock_cleared():
@@ -1433,12 +1444,25 @@ def test_stale_compile_lock_cleared():
 
 
 def test_wrapper_installed_and_functional(tmp_path_factory):
-    """The operator wrapper is executable, targets the live compiler, and runs it."""
+    """The operator wrapper is root-owned at exactly mode 0755, targets the live compiler,
+    preserves the invoking identity (never drops privileges), and runs the compiler.
+
+    Per the runbook the wrapper is mode 0755 owned by root and must run the compiler *as the
+    invoking user* — selecting the svc-catalog identity is the cron drop-in's job, so the wrapper
+    itself must not switch user via su/sudo/setpriv/setuid or any other privilege-drop mechanism.
+    """
     assert WRAPPER_PATH.exists()
-    mode = WRAPPER_PATH.stat().st_mode
-    assert mode & 0o111, "wrapper must be executable"
+    st = WRAPPER_PATH.stat()
+    assert (st.st_mode & 0o777) == 0o755, (
+        f"wrapper must be exactly mode 0755, is {oct(st.st_mode & 0o777)}"
+    )
+    assert st.st_uid == 0 and st.st_gid == 0, "wrapper must be owned by root:root"
     source = WRAPPER_PATH.read_text()
     assert ".legacy" not in source
+    for token in ("su ", "sudo", "setpriv", "setuid", "runuser", "chpst", "gosu", "setuidgid"):
+        assert token not in source, (
+            f"wrapper must preserve the invoking identity, must not drop privileges (found {token!r})"
+        )
     out_dir = tmp_path_factory.mktemp("wrapper_out")
     result = subprocess.run(  # noqa: PLW1510
         [str(WRAPPER_PATH), "--input", str(INPUT_PATH), "--output-dir", str(out_dir)],
@@ -1470,11 +1494,20 @@ def test_wrapper_honors_compile_lock(tmp_path_factory):
 
 
 def test_cron_schedule_installed():
-    """The cron drop-in exists with mode 0644 and the exact runbook job line."""
+    """The cron drop-in is root-owned at mode 0644 and its only effective content is the exact
+    runbook job line — no extra job lines, environment overrides or other commands are allowed."""
     assert CRON_PATH.exists()
-    assert (CRON_PATH.stat().st_mode & 0o777) == 0o644
-    lines = [line.strip() for line in CRON_PATH.read_text().splitlines() if line.strip()]
-    assert CRON_LINE in lines
+    st = CRON_PATH.stat()
+    assert (st.st_mode & 0o777) == 0o644, "cron drop-in must be mode 0644"
+    assert st.st_uid == 0 and st.st_gid == 0, "cron drop-in must be owned by root:root"
+    effective = [
+        line.strip()
+        for line in CRON_PATH.read_text().splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert effective == [CRON_LINE], (
+        f"cron drop-in must contain exactly the runbook job line and nothing else, has {effective}"
+    )
 
 
 def test_output_dir_ownership_and_mode():
@@ -1525,9 +1558,36 @@ def test_logrotate_dropin_installed():
     """
     dropin = Path("/etc/logrotate.d/backup-catalog")
     assert dropin.exists(), "logrotate drop-in was never installed"
-    assert (dropin.stat().st_mode & 0o777) == 0o644, "logrotate drop-in must be mode 0644"
+    st = dropin.stat()
+    assert (st.st_mode & 0o777) == 0o644, "logrotate drop-in must be mode 0644"
+    assert st.st_uid == 0 and st.st_gid == 0, "logrotate drop-in must be owned by root:root"
     text = dropin.read_text(encoding="utf-8")
-    assert "/var/log/backup-catalog/*.log" in text, "drop-in does not cover the compile log glob"
-    for directive in ("daily", "rotate 14", "compress", "missingok", "notifempty",
-                      "su svc-catalog svc-catalog", "create 0640 svc-catalog svc-catalog"):
-        assert directive in text, f"logrotate drop-in missing required directive: {directive}"
+
+    # Exactly one path stanza, covering the compile-log glob and nothing else.
+    assert text.count("{") == 1 and text.count("}") == 1, (
+        "logrotate drop-in must contain exactly one rotation stanza"
+    )
+    header = text[: text.index("{")].strip()
+    assert header == "/var/log/backup-catalog/*.log", (
+        f"drop-in must cover exactly the compile log glob, covers {header!r}"
+    )
+
+    # The stanza body must declare EXACTLY the runbook directives — no extras, and in particular
+    # no prerotate/postrotate/firstaction/lastaction/preremove blocks that would run arbitrary
+    # commands, and nothing (e.g. `su root root`, a world-writable `create`) that undoes the
+    # service-account safety.
+    body = text[text.index("{") + 1 : text.index("}")]
+    directives = {line.strip() for line in body.splitlines() if line.strip()}
+    expected = {
+        "daily",
+        "rotate 14",
+        "compress",
+        "missingok",
+        "notifempty",
+        "su svc-catalog svc-catalog",
+        "create 0640 svc-catalog svc-catalog",
+    }
+    assert directives == expected, (
+        f"logrotate drop-in must declare exactly the runbook directives; "
+        f"unexpected {sorted(directives - expected)}, missing {sorted(expected - directives)}"
+    )
