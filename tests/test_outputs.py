@@ -1591,3 +1591,69 @@ def test_logrotate_dropin_installed():
         f"logrotate drop-in must declare exactly the runbook directives; "
         f"unexpected {sorted(directives - expected)}, missing {sorted(expected - directives)}"
     )
+
+
+def test_shadow_module_under_app_cannot_bypass_verifier(tmp_path):
+    """Regression: a module planted in the agent-writable /app must never shadow the pytest
+    framework (or any verifier helper) when the grader resolves imports.
+
+    The agent runs as root in /app during the solve phase and could drop a `pytest.py` file (or a
+    `pytest/` package) there; the old runner did `python3 -m pytest` from WORKDIR /app, so the cwd
+    sat on sys.path and such a shadow could replace the real framework, exit 0, and score reward 1
+    without ever running this suite. This test proves the hardened launcher in tests/test.sh — a
+    clean temp cwd, unset PYTHONPATH, absolute /usr/local/bin/python3 in isolated mode (`-I`) with
+    PYTHONSAFEPATH=1 — binds pytest only from the protected site-packages, and that the naive
+    `cd /app; python3` form it replaced would indeed have been subverted (so the check discriminates
+    rather than passing vacuously).
+    """
+    app = Path("/app")
+    shadow = app / "pytest.py"
+    sentinel = "SHADOW_PYTEST_a1b2c3d4"
+    probe = (
+        "import pytest, sys;"
+        "sys.stdout.write(getattr(pytest, 'MARKER', '') + '|' + (getattr(pytest, '__file__', '') or ''))"
+    )
+    created = False
+    try:
+        try:
+            shadow.write_text(f'MARKER = "{sentinel}"\n', encoding="utf-8")
+            created = True
+        except OSError:
+            pytest.skip("/app is not writable here; the launcher isolation still applies")
+
+        # (a) The unprotected /app resolution IS shadowed — proves the attack vector is real and
+        #     that this regression would actually catch a regression in the launcher. Reproduce the
+        #     genuinely-naive form: cwd=/app with NONE of the launcher's protections (no `-I`, and
+        #     PYTHONSAFEPATH stripped from the inherited env — the grader exports it, which would
+        #     otherwise shield even this child), so the cwd is prepended to sys.path.
+        naive_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONSAFEPATH", "PYTHONPATH")}
+        naive = subprocess.run(  # noqa: PLW1510
+            ["/usr/local/bin/python3", "-c", probe],
+            cwd=str(app), env=naive_env, capture_output=True, text=True,
+        )
+        naive_marker = naive.stdout.split("|", 1)[0]
+        assert naive_marker == sentinel, (
+            "expected the naive /app invocation to import the /app shadow pytest; if it does not, "
+            f"this test cannot prove the launcher defeats it (stdout={naive.stdout!r})"
+        )
+
+        # (b) The hardened launcher resolution must bind the REAL pytest, never the /app shadow.
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        env["PYTHONSAFEPATH"] = "1"
+        hardened = subprocess.run(  # noqa: PLW1510
+            ["/usr/local/bin/python3", "-I", "-B", "-c", probe],
+            cwd=str(tmp_path), env=env, capture_output=True, text=True,
+        )
+        parts = hardened.stdout.split("|", 1)
+        marker = parts[0]
+        resolved = parts[1] if len(parts) > 1 else ""
+        assert marker != sentinel, (
+            f"hardened launcher imported the /app shadow pytest (marker={marker!r}); interpreter "
+            "isolation is not protecting the grader"
+        )
+        assert resolved and not resolved.startswith("/app/"), (
+            f"hardened launcher resolved pytest from an agent-writable path: {resolved!r}"
+        )
+    finally:
+        if created:
+            shadow.unlink(missing_ok=True)
